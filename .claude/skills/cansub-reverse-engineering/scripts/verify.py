@@ -44,7 +44,7 @@ def _num(x) -> float:
     return float(getattr(x, "value", x))
 
 
-def _decoded_raw(g, msg, sig) -> np.ndarray:
+def _decoded_raw(g, msg, sig, vals) -> np.ndarray:
     """Sign-applied raw integer series for the signal (for plausibility).
 
     Decodes the raw field value via cantools (scaling=False) so the geometry is
@@ -54,6 +54,8 @@ def _decoded_raw(g, msg, sig) -> np.ndarray:
     Motorola signal (e.g. a 14-bit field at start_bit 5 -> byte=-1, width=1),
     which poisoned the plausibility/extreme checks while the main decode was fine.
     """
+    if g is None:  # ISO-TP: there is no fixed-length frame to re-read
+        return np.round((vals - float(sig.offset)) / float(sig.scale))
     out = np.full(len(g.be_int), np.nan)
     for i, be in enumerate(g.be_int):
         payload = int(be).to_bytes(g.length, "big")
@@ -111,7 +113,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True)
-    ap.add_argument("--dbc", required=True)
+    ap.add_argument("--dbc", required=True,
+                    help="can1-<name>.dbc = use it on CAN1 only (--can overrides)")
+    ap.add_argument("--signal", help="signal to verify, for a DBC that holds several "
+                    "(MESSAGE.SIGNAL if the name is not unique). Default: the first one")
+    common.add_can_arg(ap)
     ap.add_argument("--sidecar", help="optional human reference overlay")
     ap.add_argument("--lag", type=float, help="apply this reference lag (s); else auto-search")
     ap.add_argument("--max-lag", type=float, default=LAG_WINDOW_S,
@@ -128,22 +134,39 @@ def main() -> int:
                     help="seconds to skip at the start of each --ref-window (click jitter)")
     args = ap.parse_args()
 
-    db = cantools.database.load_file(args.dbc)
-    msg = db.messages[0]
-    sig = msg.signals[0]
+    db = cantools.database.load_file(args.dbc, strict=False)
+    msg, sig = db.messages[0], db.messages[0].signals[0]
+    if args.signal:
+        want = args.signal.lower()
+        hits = [(m, s) for m in db.messages for s in m.signals
+                if want in (s.name.lower(), f"{m.name}.{s.name}".lower())]
+        if len(hits) != 1:
+            print(f"ERROR: {len(hits)} signals are named '{args.signal}' in {args.dbc}"
+                  + (": use " + " or ".join(f"{m.name}.{s.name}" for m, s in hits) if hits else ""),
+                  file=sys.stderr)
+            return 1
+        msg, sig = hits[0]
     signal_name = sig.name
     unit = sig.unit or ""
 
-    df = common.load_trace(args.trace)
-    groups = common.group_by_id(df)
+    df = common.load_trace(args.trace, channel=args.can if args.can is not None
+                           else common.dbc_channel(args.dbc))
+    isotp = common.isotp_config(msg) is not None
+    groups = {} if isotp else common.group_by_id(df)
+    if isotp:
+        sub = df[df["id"] == msg.frame_id]
+        dec = [(ti, _num(v[signal_name])) for ti, v in
+               common.decode_message(msg, zip(sub["t"], sub["data"])) if signal_name in v]
+        groups = {msg.frame_id: None} if dec else {}
     if msg.frame_id not in groups:
-        print(f"ERROR: no frames for ID 0x{msg.frame_id:X} in trace.", file=sys.stderr)
+        print(f"ERROR: no frames for ID 0x{msg.frame_id:X} in trace"
+              + (" that hold this signal." if isotp else "."), file=sys.stderr)
         return 1
     g = groups[msg.frame_id]
 
-    t = g.t
-    vals = []
-    for be in g.be_int:
+    t = g.t if g else np.array([ti for ti, _ in dec])
+    vals = [] if g else [v for _, v in dec]
+    for be in (g.be_int if g else ()):
         payload = int(be).to_bytes(g.length, "big")
         try:
             dec = msg.decode(payload, allow_truncated=True)
@@ -167,7 +190,7 @@ def main() -> int:
     # ("gate on the clean subset") so a correctly-located field can't false-FAIL
     # purely on kept sentinels (their engine-off jumps trip wrap_rate). The
     # --drop-extreme flag additionally removes them from the plot.
-    raw = _decoded_raw(g, msg, sig)
+    raw = _decoded_raw(g, msg, sig, vals)
     extreme = common.detect_extreme_outliers(raw, sig.length, t=t)
     extreme_mask = extreme["mask"] if extreme else None
     high_conf = bool(extreme and extreme.get("confidence") == "high")

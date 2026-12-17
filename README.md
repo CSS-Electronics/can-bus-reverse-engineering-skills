@@ -8,9 +8,11 @@ length, endianness, scale and offset, and verify the result.
 
 The skills assume that you are using a [CANsub](https://www.csselectronics.com/products/can-fd-usb-interface-ethernet-cansub-2) CAN bus interface from [CSS Electronics](https://www.csselectronics.com) to either record CSV log files via e.g. the [webCAN](https://www.csselectronics.com/pages/webcan-can-bus-streaming-software-browser) tool, or stream data in real-time via USB/Ethernet.
 
-The repo bundles three skills (auto-discovered when you open the folder in Claude
+The repo bundles five skills (auto-discovered when you open the folder in Claude
 Code):
 
+- **vehicle-dbc-lookup** - look up which DBC files, UDS requests and OBD2 PIDs already exist for your car
+- **cansub-uds-obd2** - read UDS / OBD2 data from the car via the CANsub and record it
 - **cansub-reverse-engineering** - the workflow
 - **combine-dbc** - merge per-signal DBCs into one
 - **cansub-knowledge** - CANsub specs / API reference
@@ -54,11 +56,21 @@ Plug the CANsub into your computer (USB) and into the vehicle's OBD2 port using 
 OBD2-DB9 adapter cable. Start the engine (or set the ignition on) so there's live
 CAN traffic to capture. We recommend verifying via [webCAN](https://www.csselectronics.com/pages/webcan-can-bus-streaming-software-browser) that you can stream raw proprietary CAN bus data before proceeding. If not, consider our [contactless CAN reader](https://www.csselectronics.com/products/contactless-can-bus-reader-adapter). 
 
+## Start with what is already known about your car
+
+For 800+ passenger cars, our [vehicle DBC database](https://canlogger.csselectronics.com/tools/vehicle-dbc/) holds DBC files, UDS request lists and the supported OBD2 PIDs. The skills download the files for your car and check them against your own data before they are used, since a file can be incomplete or made for another model year.
+
+**Safety:** The `cansub-uds-obd2` skill sends diagnostic requests to the car. It only reads data (services 01, 09, 21 and 22) and asks you before it sends anything. Use it with the car parked and the ignition on, and at your own risk. It has been tested with simulated cars over real CANsub hardware, but not yet in a real car. The other skills never send data frames.
+
 ## Try it
 
 Open the Claude Code panel in VS Code and ask, for example:
 
 > I've connected my CANsub to my car via the OBD2-DB9 cable. Help me check if there is live proprietary CAN data available - and then help me reverse engineer my door locks
+
+> I have a 2023 Kia EV6 (EU). Which battery signals can I get from it, and can you log state of charge and cell voltages via my CANsub?
+
+> Is there a DBC for my 2010 Mercedes E350? Check it against Mercedes-E350-2010-obd2-can.csv and tell me which signals are correct
 
 > Reverse engineer Speed and RPM from the proprietary CAN data found in Mercedes-E350-2010-obd2-can.csv (contains OBD2 reference data).
 
@@ -98,8 +110,12 @@ this combined DBC in [webCAN](https://www.csselectronics.com/pages/webcan-can-bu
 and stream live from your CANsub to see your reverse-engineered signals decoded in
 real time - a final, live confirmation of the results.
 
+If your log holds data from two CAN channels, each channel gets its own DBC: `can1-<application>.dbc` and `can2-<application>.dbc`. The same CAN ID on two channels is two different messages, so they are never mixed.
+
 ## License and attribution
 
 These skills are fully open source under the [MIT License](LICENSE) - you are free to use, modify and distribute them in your own projects.
+
+The vehicle data is not part of this repo. Files you download from the database have their own license (mostly [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), some MIT), which is stated in the lookup. It applies if you share them.
 
 If you use them in your projects, videos or blog posts, we'd appreciate a reference to our article: [CAN bus reverse engineering with AI](https://www.csselectronics.com/pages/can-bus-reverse-engineering-ai-llm-claude).

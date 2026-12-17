@@ -16,6 +16,8 @@ from pathlib import Path
 
 import cantools
 
+import common
+
 
 def _rebuild_message(frame_id, name, is_ext, signals):
     length = max((s.start + s.length + 7) // 8 for s in signals)
@@ -32,6 +34,10 @@ def main() -> int:
     args = ap.parse_args()
 
     into = Path(args.into)
+    a, b = common.dbc_channel(into), common.dbc_channel(args.add)
+    if a != b:
+        raise SystemExit(f"ERROR: {into.name} and {Path(args.add).name} are for different CAN channels "
+                         f"(canN- prefix). The same ID on another channel is another message: keep one DBC per channel.")
     project = cantools.database.load_file(str(into)) if into.exists() \
         else cantools.database.Database()
     add = cantools.database.load_file(args.add)

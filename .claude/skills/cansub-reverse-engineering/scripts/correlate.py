@@ -48,7 +48,7 @@ def _candidate_fields(group, max_width=2):
                 yield (b, w, "big")
 
 
-def flagged_bytes(trace_path: str) -> dict:
+def flagged_bytes(trace_path: str, channel: int | None = None) -> dict:
     """Read temp-output/survey_<label>.json (written by survey.py) and return
     {can_id: {counter byte indices}} (empty if no survey).
 
@@ -56,7 +56,7 @@ def flagged_bytes(trace_path: str) -> dict:
     survey's checksum flag is a heuristic hint only (a wide little-endian signal's
     low byte can look like a checksum without a reference), so it is NOT excluded.
     """
-    sp = common.default_survey_json(trace_path)
+    sp = common.default_survey_json(trace_path, channel)
     if not sp.exists():
         return {}
     try:
@@ -250,6 +250,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True)
+    common.add_can_arg(ap)
     ap.add_argument("--sidecar", required=True)
     ap.add_argument("--type", choices=["continuous", "discrete"], required=True)
     ap.add_argument("--ids", help="limit to comma-separated IDs, e.g. 0x123,0x200")
@@ -278,11 +279,11 @@ def main() -> int:
     ap.add_argument("--no-plots", action="store_true", help="skip the heatmap PNG")
     args = ap.parse_args()
 
-    df = common.load_trace(args.trace)
+    df = common.load_trace(args.trace, channel=args.can)
     sidecar = common.load_sidecar(args.sidecar)
     ids = [int(x, 0) for x in args.ids.split(",")] if args.ids else None
     exclude = {int(x, 0) for x in args.exclude_ids.split(",")} if args.exclude_ids else None
-    flagged = {} if args.no_skip_flagged else flagged_bytes(args.trace)
+    flagged = {} if args.no_skip_flagged else flagged_bytes(args.trace, args.can)
 
     if args.type == "continuous":
         results = correlate_continuous(df, sidecar, ids, args.max_width, args.top,
@@ -307,7 +308,7 @@ def main() -> int:
     for r in top:
         print("  ".join(f"{str(r[c]):>10}" for c in cols))
 
-    stem = Path(args.sidecar).stem.replace("sidecar_", "")
+    stem = Path(args.sidecar).stem.replace("sidecar_", "") + common.channel_tag(args.can)
     out = Path(args.json) if args.json else Path(f"temp-output/candidates_{stem}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(top, indent=2), encoding="utf-8")
@@ -342,7 +343,8 @@ def main() -> int:
               f"{b['order']}-endian signed={b['signed']} (score {b['score']}, "
               f"lag {b['lag_s']}s)\nNext: build_dbc.py --id 0x{b['id_hex']} "
               f"--byte {b['byte']} --width {b['width']} --order {b['order']} "
-              f"--lag {b['lag_s']}" + (" --signed" if b['signed'] else ""))
+              f"--lag {b['lag_s']}" + (" --signed" if b['signed'] else "")
+              + (f" --can {args.can}" if args.can is not None else ""))
     return 0
 
 

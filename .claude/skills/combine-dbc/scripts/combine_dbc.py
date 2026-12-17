@@ -9,6 +9,9 @@ Layout it expects (produced by the cansub-reverse-engineering skill):
     decoding-output/<application>/<signal>/<signal>.dbc   # inputs (one per signal)
     decoding-output/<application>/<application>.dbc        # combined output
 
+Inputs named canN-<signal>.dbc belong to that CAN channel. The same frame id on another
+channel is another message, so each channel gets its own output: canN-<application>.dbc
+
 Signals sharing a CAN frame id are merged into one message; a re-merged signal of
 the same name replaces the previous definition (so re-running is idempotent).
 
@@ -20,10 +23,17 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 import cantools
+
+
+def channel_prefix(path: Path) -> str:
+    """"can1-" for can1-<name>.dbc, "" without a channel prefix."""
+    m = re.match(r"can\d{1,2}-", path.name, re.I)
+    return m.group(0).lower() if m else ""
 
 
 def _rebuild_message(frame_id, name, is_ext, length, signals):
@@ -82,6 +92,14 @@ def main() -> int:
     else:
         paths = sorted(app_dir.glob("*/*.dbc"))
     paths = [p for p in paths if p.resolve() != out.resolve()]
+    groups = {}
+    for p in paths:
+        groups.setdefault(channel_prefix(p), []).append(p)
+    if args.out and len(groups) > 1:
+        print("ERROR: the inputs are for several CAN channels (" + ", ".join(
+            g.rstrip("-") or "no prefix" for g in sorted(groups)) + "), so they cannot go in one --out "
+            "file. Leave out --out (one DBC per channel), or pick one channel with --inputs.", file=sys.stderr)
+        return 1
 
     missing = [p for p in paths if not p.is_file()]
     if missing:
@@ -93,6 +111,15 @@ def main() -> int:
               file=sys.stderr)
         return 1
 
+    if "" in groups and len(groups) > 1:
+        print("[!] Some inputs have no canN- prefix: they are combined separately. Add the prefix "
+              "if you know their channel: " + ", ".join(p.name for p in groups[""]))
+    for prefix, group in sorted(groups.items()):
+        combine(group, out if args.out else app_dir / f"{prefix}{app_name}.dbc", app_name)
+    return 0
+
+
+def combine(paths: list[Path], out: Path, app_name: str) -> None:
     print(f"Combining {len(paths)} signal DBC(s) for '{app_name}':")
     for p in paths:
         print(f"  + {p}")
@@ -108,7 +135,6 @@ def main() -> int:
     for m in sorted(db.messages, key=lambda m: m.frame_id):
         names = ", ".join(s.name for s in m.signals)
         print(f"  0x{m.frame_id:X}: {names}")
-    return 0
 
 
 if __name__ == "__main__":

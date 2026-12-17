@@ -60,6 +60,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True)
+    common.add_can_arg(ap)
     ap.add_argument("--sidecar", help="reference (omit only with --scale/--offset)")
     ap.add_argument("--id", required=True, help="CAN id, e.g. 0x123")
     ap.add_argument("--byte", type=int, help="start byte offset (byte-aligned field)")
@@ -107,7 +108,7 @@ def main() -> int:
     args = ap.parse_args()
 
     can_id = int(args.id, 0)
-    df = common.load_trace(args.trace)
+    df = common.load_trace(args.trace, channel=args.can)
     groups = common.group_by_id(df)
     if can_id not in groups:
         print(f"ERROR: ID 0x{can_id:X} not in trace (or payload too long).", file=sys.stderr)
@@ -281,7 +282,7 @@ def main() -> int:
     if args.unit:
         sig.unit = args.unit
 
-    out = Path(args.out) if args.out else Path(f"temp-output/{args.name}.dbc")
+    out = common.channel_dbc_path(args.out or f"temp-output/{args.name}.dbc", df, can_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     # newline="" preserves cantools' CRLF line endings verbatim; without it,
     # text-mode writing on Windows translates each \n to \r\n, yielding \r\r\n.

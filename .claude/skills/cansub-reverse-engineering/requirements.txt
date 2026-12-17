@@ -4,6 +4,7 @@
 # The repo-root requirements.txt is a superset used by install.bat.
 python-can>=4.6.0
 python-can-cansub>=2026.9.24
+can-isotp>=2.0,<3    # cansub-uds-obd2: multi-frame UDS / OBD2
 cantools>=41.0
 numpy>=2.0
 pandas>=2.2

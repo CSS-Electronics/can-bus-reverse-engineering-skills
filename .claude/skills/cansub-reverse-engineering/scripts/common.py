@@ -12,9 +12,11 @@ cantools without any hardware.
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -268,11 +270,46 @@ WEBCAN_COLUMNS = [
 ]
 
 
-def load_trace(path: str, rx_only: bool = True) -> pd.DataFrame:
+ALL_CHANNELS = "all"  # load_trace: every channel, for callers that keep them apart themselves
+CHANNEL_PREFIX = re.compile(r"^can(\d{1,2})-", re.I)
+
+
+def dbc_channel(path) -> int | None:
+    """CAN channel a DBC belongs to, from its file name: can1-xyz.dbc -> 1 (None = no prefix)."""
+    m = CHANNEL_PREFIX.match(Path(path).name)
+    return int(m.group(1)) if m else None
+
+
+def add_can_arg(ap) -> None:
+    """--can <n>: the channel to analyze (same meaning in every analysis script)."""
+    ap.add_argument("--can", type=int, metavar="N",
+                    help="use only the frames of this CAN channel (BusChannel in the log). "
+                         "Needed when the log holds the same CAN ID on several channels")
+
+
+def channel_dbc_path(path, df: pd.DataFrame, can_id: int) -> Path:
+    """Output DBC path, with the canN- prefix when the log holds several channels.
+
+    The same CAN ID can be another message on another channel, so a DBC made from such
+    a log must say which channel it is for. A prefix the caller chose is kept.
+    """
+    path = Path(path)
+    if len(df.attrs.get("channels", [])) < 2 or dbc_channel(path) is not None:
+        return path
+    ch = df.loc[df["id"] == can_id, "ch"].dropna()
+    return path.with_name(f"can{int(ch.iloc[0])}-{path.name}") if len(ch) else path
+
+
+def load_trace(path: str, rx_only: bool = True, channel: int | None = None) -> pd.DataFrame:
     """Load a webCAN-format CSV trace into a DataFrame.
 
     Columns: t (float epoch), ch (int), id (int), ext (bool), is_fd (bool),
     rtr (bool), data (bytes), length (int). Sorted by time.
+
+    channel: keep only this CAN channel. Without it, a log with the same CAN ID on
+    several channels is REFUSED (SystemExit): these are different messages, and the
+    per-ID analysis would splice them into one signal.
+    df.attrs["channels"] lists the channels of the whole log (before the filter).
     """
     df = pd.read_csv(path, sep=";", dtype=str).fillna("")
     if list(df.columns[:12]) != WEBCAN_COLUMNS:
@@ -290,7 +327,134 @@ def load_trace(path: str, rx_only: bool = True) -> pd.DataFrame:
     out["length"] = out["data"].apply(len)
     if rx_only:
         out = out[out["dir"] == 0]
-    return out.sort_values("t").reset_index(drop=True)
+    channels = sorted(int(c) for c in out["ch"].dropna().unique())
+    if channel == ALL_CHANNELS:
+        pass
+    elif channel is not None:
+        out = out[out["ch"] == channel]
+        if out.empty:
+            raise SystemExit(f"ERROR: no frames on CAN{channel} in {path} (channels in the log: "
+                             f"{', '.join(f'CAN{c}' for c in channels) or 'none'}).")
+    elif len(channels) > 1:
+        per_id = out.groupby("id")["ch"].nunique()
+        shared = [f"0x{int(i):X}" for i in per_id[per_id > 1].index]
+        if shared:
+            raise SystemExit(
+                f"ERROR: {len(shared)} CAN ID(s) are on more than one channel in {path}: "
+                f"{', '.join(shared[:8])}{', ...' if len(shared) > 8 else ''}.\n"
+                f"The same ID on another channel is another message, so the channels are never "
+                f"combined.\nRun once per channel with --can {channels[0]} / "
+                f"--can {channels[1]}, or name the DBC can{channels[0]}-<name>.dbc.")
+    out = out.sort_values("t").reset_index(drop=True)
+    out.attrs["channels"] = channels
+    return out
+
+
+# ---------------------------------------------------------------------------
+# DBC decoding of a trace: plain messages and ISO-TP (multi-frame UDS / OBD2)
+# ---------------------------------------------------------------------------
+
+class Reassembler:
+    """ISO-TP receive side for one CAN ID (classic CAN frames).
+
+    feed() returns (start time, payload) once a message is complete. The start time is
+    that of the first frame: The ECU has sampled its values by then, the consecutive
+    frames follow later (50 ms or more when the Flow Control frame is sent on a timer).
+    """
+
+    def __init__(self):
+        self.buf, self.total, self.sn, self.t0 = b"", None, 0, 0.0
+
+    def feed(self, t: float, d: bytes) -> tuple[float, bytes] | None:
+        if not d:
+            return None
+        pci = d[0] >> 4
+        if pci == 0:  # single frame
+            ln = d[0] & 0x0F
+            self.total = None
+            return (t, d[1:1 + ln]) if 0 < ln < len(d) else None
+        if pci == 1 and len(d) > 2:  # first frame
+            self.total = ((d[0] & 0x0F) << 8) | d[1]
+            self.buf, self.sn, self.t0 = d[2:], 1, t
+            return None
+        if pci == 2 and self.total is not None:  # consecutive frame
+            if (d[0] & 0x0F) != self.sn % 16:
+                self.total = None  # a frame is missing: drop the message
+                return None
+            self.sn += 1
+            self.buf += d[1:]
+            if len(self.buf) >= self.total:
+                out, self.total = self.buf[:self.total], None
+                return self.t0, out
+        return None  # flow control, or out of sequence
+
+
+def _attr(message, name):
+    attrs = getattr(message.dbc, "attributes", None) or {}
+    return attrs[name].value if name in attrs else None
+
+
+def isotp_config(message) -> dict | None:
+    """ISO-TP settings of a DBC message, or None for a plain CAN message.
+
+    TransportProtocolType "ISOTP" marks messages whose layout is the reassembled
+    payload (as in webCAN and the CSS MF4 decoders). The IsoTp* attributes exist in the
+    UDS DBC files of the CSS vehicle database for extended addressing (BMW, Toyota, ...):
+    every CAN frame then starts with an address byte.
+    """
+    if str(_attr(message, "TransportProtocolType") or "").upper() != "ISOTP":
+        return None
+    extended = _attr(message, "IsoTpAddressing") in (1, "Extended")
+    return {"rx_addr": _attr(message, "IsoTpRxAddress") if extended else None,
+            "tx_id": _attr(message, "IsoTpTxId") if extended else None}
+
+
+def decode_message(message, frames) -> list[tuple[float, dict]]:
+    """[(t, {signal: value})] for one DBC message from its (t, data) frames, in time order.
+
+    ISO-TP messages are reassembled first; their service / DID selector signals are left
+    out. Frames the DBC does not cover (unknown multiplexer value, too short) are skipped.
+    """
+    cfg = isotp_config(message)
+    out = []
+    if cfg is None:
+        for t, data in frames:
+            try:
+                out.append((float(t), message.decode(bytes(data), decode_choices=False,
+                                                     allow_truncated=True)))
+            except Exception:  # noqa: BLE001 - not in this DBC
+                continue
+        return out
+    selectors = {s.name for s in message.signals if s.is_multiplexer}
+    rx = Reassembler()
+    for t, data in frames:
+        if cfg["rx_addr"] is not None:
+            if not data or data[0] != cfg["rx_addr"]:
+                continue
+            data = data[1:]
+        done = rx.feed(float(t), bytes(data))
+        if done is None:
+            continue
+        try:
+            dec = message.decode(done[1], decode_choices=False, allow_truncated=True,
+                                 allow_excess=True)
+        except Exception:  # noqa: BLE001 - unknown DID, or a negative response (0x7F)
+            continue
+        out.append((done[0], {k: v for k, v in dec.items() if k not in selectors}))
+    return out
+
+
+def isotp_request_id(message) -> int | None:
+    """CAN ID of the requests that a UDS / OBD2 response message answers (best guess)."""
+    cfg = isotp_config(message)
+    if cfg and cfg["tx_id"]:
+        return int(cfg["tx_id"])
+    i = message.frame_id
+    if not message.is_extended_frame:
+        return i - 8 if i >= 0x708 else None
+    if (i >> 16) & 0xFF == 0xDA:  # 18DA <target> <source>: the request has the two swapped
+        return (i & 0x1FFF0000) | ((i & 0xFF) << 8) | ((i >> 8) & 0xFF)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1647,7 +1811,12 @@ def resolve_plots_dir(arg, fallback: str = "temp-output/analysis-plots"):
     return d
 
 
-def default_survey_json(trace_path):
+def channel_tag(channel: int | None) -> str:
+    """File name suffix that keeps the outputs of two channels of one log apart."""
+    return f"_can{channel}" if channel is not None else ""
+
+
+def default_survey_json(trace_path, channel: int | None = None):
     """Default path for survey.py's machine-readable JSON: always under
     temp-output/ (a working file), NEVER next to the trace - the offline trace is
     often the user's read-only input log (e.g. in TEMP/), which must not be
@@ -1659,7 +1828,7 @@ def default_survey_json(trace_path):
     conceptually)."""
     from pathlib import Path
     label = Path(trace_path).stem.replace("trace_", "")
-    return Path("temp-output") / f"survey_{label}.json"
+    return Path("temp-output") / f"survey_{label}{channel_tag(channel)}.json"
 
 
 def _brand_cmap(kind: str = "score"):
@@ -2473,6 +2642,12 @@ def _selftest() -> int:
     print(f"  byte-align snap (3|10->0|16 {okS1}/aligned-none {okS2}/active-block {okS3}/"
           f"signed-msb {okS4}) -> {'OK' if snap_ok else 'FAIL'}")
 
+    # --- ISO-TP decoding + channel handling ---
+    tp_ok = _isotp_channel_selftest()
+    ok = ok and tp_ok
+    print(f"  ISO-TP reassembly (single/multi/extended addressing/lost frame) + channels never "
+          f"combined -> {'OK' if tp_ok else 'FAIL'}")
+
     # --- headless plot smoke test: all four step visualizations render to PNG ---
     plot_ok = _plot_smoke()
     ok = ok and plot_ok
@@ -2481,6 +2656,57 @@ def _selftest() -> int:
 
     print("selftest:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
+
+
+def _isotp_channel_selftest() -> bool:
+    import tempfile
+    dbc = ('VERSION ""\n\nNS_ :\n\nBS_:\n\nBU_:\n\n'
+           'BO_ 2028 Bms: 20 X\n SG_ S M : 7|8@0+ (1,0) [0|255] "" X\n'
+           ' SG_ R m98M : 15|16@0+ (1,0) [0|65535] "" X\n'
+           ' SG_ Speed m257 : 151|8@0+ (0.5,0) [0|127] "km/h" X\n\n'
+           'BO_ 1543 Bmw: 6 X\n SG_ S M : 7|8@0+ (1,0) [0|255] "" X\n'
+           ' SG_ R m98M : 15|16@0+ (1,0) [0|65535] "" X\n'
+           ' SG_ Soc m57345 : 31|16@0+ (0.1,0) [0|6553.5] "%" X\n\n'
+           'BA_DEF_ BO_ "TransportProtocolType" STRING ;\n'
+           'BA_DEF_ BO_ "IsoTpAddressing" ENUM "Normal","Extended";\n'
+           'BA_DEF_ BO_ "IsoTpTxId" INT 0 536870911;\nBA_DEF_ BO_ "IsoTpRxAddress" INT 0 255;\n'
+           'BA_DEF_DEF_ "TransportProtocolType" "";\nBA_DEF_DEF_ "IsoTpAddressing" "Normal";\n'
+           'BA_DEF_DEF_ "IsoTpTxId" 0;\nBA_DEF_DEF_ "IsoTpRxAddress" 0;\n'
+           'BA_ "TransportProtocolType" BO_ 2028 "ISOTP";\n'
+           'BA_ "TransportProtocolType" BO_ 1543 "ISOTP";\nBA_ "IsoTpAddressing" BO_ 1543 1;\n'
+           'BA_ "IsoTpTxId" BO_ 1543 1777;\nBA_ "IsoTpRxAddress" BO_ 1543 241;\n'
+           'SG_MUL_VAL_ 2028 R S 98-98;\nSG_MUL_VAL_ 2028 Speed R 257-257;\n'
+           'SG_MUL_VAL_ 1543 R S 98-98;\nSG_MUL_VAL_ 1543 Soc R 57345-57345;\n')
+    db = cantools.database.load_string(dbc, "dbc", strict=False)
+    bms, bmw = db.get_message_by_name("Bms"), db.get_message_by_name("Bmw")
+    pay = bytes([0x62, 1, 1]) + bytes(15) + bytes([100, 0])       # 20 bytes, Speed = 50
+    ff, cf1, cf2 = bytes([0x10, 20]) + pay[:6], b"\x21" + pay[6:13], b"\x22" + pay[13:20]
+    h = bytes.fromhex
+    multi = decode_message(bms, [(1.0, ff), (1.1, cf1), (1.2, cf2), (2.0, ff), (2.2, cf2),
+                                 (3.0, h("037F2231AAAAAAAA"))])  # complete, lost frame, negative
+    ext = decode_message(bmw, [(5.0, h("F10562E00101F4FF")), (5.1, h("120562E00103E8FF"))])
+    ok = multi == [(1.0, {"Speed": 50.0})] and ext == [(5.0, {"Soc": 50.0})]
+    ok &= isotp_request_id(bms) == 0x7E4 and isotp_request_id(bmw) == 0x6F1
+    ok &= dbc_channel("x/can2-a.dbc") == 2 and dbc_channel("canary-1.dbc") is None
+    head = ";".join(WEBCAN_COLUMNS)
+    rows = [f"{i / 10:.1f};{c};{cid};0;1;1;0;0;0;0;0;{c:02X}"
+            for i in range(20) for c, cid in ((1, "123"), (2, "123"), (2, "200"))]
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "t.csv"
+        p.write_text("\n".join([head, *rows]), encoding="utf-8")
+        for bad in (None, 3):           # shared ID without --can, and a channel that is not there
+            try:
+                load_trace(p, channel=bad)
+                ok = False
+            except SystemExit:
+                pass
+        one = load_trace(p, channel=2)
+        ok &= set(one["ch"]) == {2} and len(one) == 40
+        ok &= channel_dbc_path("a/s.dbc", one, 0x123).name == "can2-s.dbc"
+        p.write_text("\n".join([head] + [r for r in rows if ";1;123" in r or ";2;200" in r]))
+        both = load_trace(p)            # no shared ID: works without --can
+        ok &= len(both) == 40 and channel_dbc_path("s.dbc", both, 0x123).name == "can1-s.dbc"
+    return bool(ok)
 
 
 def _plot_smoke() -> bool:

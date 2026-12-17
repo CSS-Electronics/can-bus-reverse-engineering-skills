@@ -280,6 +280,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True)
+    common.add_can_arg(ap)
     ap.add_argument("--baseline", help="a prior survey JSON (e.g. the steady baseline) to "
                     "diff against: prints which IDs/bytes became active vs that scan so the "
                     "exercised target stands out (counters/pulse frames may also activate)")
@@ -296,7 +297,7 @@ def main() -> int:
                     "trace recorded while exercising the target signal)")
     args = ap.parse_args()
 
-    df = common.load_trace(args.trace)
+    df = common.load_trace(args.trace, channel=args.can)
     if args.exclude_ids:
         excl = {int(x, 0) for x in args.exclude_ids.split(",")}
         df = df[~df["id"].isin(excl)]
@@ -314,14 +315,14 @@ def main() -> int:
         else:
             print_active_delta(rows, base_rows)
 
-    out = Path(args.json) if args.json else common.default_survey_json(args.trace)
+    out = Path(args.json) if args.json else common.default_survey_json(args.trace, args.can)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rows, indent=2), encoding="utf-8")
     print(f"\nWrote {out}")
 
     if not args.no_plots:
-        label = Path(args.trace).stem.replace("trace_", "")
-        sfx = f"-{args.suffix}" if args.suffix else ""
+        label = Path(args.trace).stem.replace("trace_", "") + common.channel_tag(args.can)
+        sfx = common.channel_tag(args.can).replace("_", "-") + (f"-{args.suffix}" if args.suffix else "")
         title = f"CAN bus bit-activity ({label}{', ' + args.suffix if args.suffix else ''})"
         png = common.resolve_plots_dir(args.plots_dir) / f"1-survey-bus-activity{sfx}.png"
         common.plot_bus_activity(png, rows, rates_by_id, title=title)

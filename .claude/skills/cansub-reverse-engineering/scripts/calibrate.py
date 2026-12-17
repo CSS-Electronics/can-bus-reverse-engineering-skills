@@ -38,9 +38,9 @@ import numpy as np
 import common
 
 
-def _load_group(trace: str, can_id: int):
+def _load_group(trace: str, can_id: int, channel: int | None = None):
     """Load a trace and return the IdGroup for can_id (raises if absent)."""
-    groups = common.group_by_id(common.load_trace(trace))
+    groups = common.group_by_id(common.load_trace(trace, channel=channel))
     if can_id not in groups:
         raise ValueError(f"ID 0x{can_id:X} not in {trace}")
     return groups[can_id]
@@ -77,7 +77,7 @@ def collect_from_points(args, can_id):
             raise ValueError(f"--point must be PHYS=TRACE, got {spec!r}")
         phys_s, trace = spec.split("=", 1)
         phys = float(phys_s)
-        g = _load_group(trace, can_id)
+        g = _load_group(trace, can_id, args.can)
         raw, ct_start, length = _field_raw(g, args)
         payload_len = g.length
         med, _, nex = _steady_stats(raw, length, g.t, args.keep_extreme)
@@ -89,7 +89,7 @@ def collect_from_points(args, can_id):
 
 def collect_from_sidecar(args, can_id):
     """Anchors from kind=='anchor' tags in one live capture (--sidecar + --trace)."""
-    g = _load_group(args.trace, can_id)
+    g = _load_group(args.trace, can_id, args.can)
     raw, ct_start, length = _field_raw(g, args)
     t = g.t
     anchor_t, anchor_v = common.anchor_reference(common.load_sidecar(args.sidecar))
@@ -129,6 +129,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--id", required=True, help="CAN id, e.g. 0x2")
+    common.add_can_arg(ap)
     ap.add_argument("--byte", type=int, help="start byte (byte-aligned field)")
     ap.add_argument("--width", type=int, help="width in bytes (byte-aligned field)")
     ap.add_argument("--start-bit", type=int, help="Intel LSB start bit (bit-level)")
@@ -298,7 +299,9 @@ def main() -> int:
     if args.unit:
         sig.unit = args.unit
 
-    out = Path(args.out) if args.out else Path(f"temp-output/{args.name}.dbc")
+    trace = args.trace or args.point[0].split("=", 1)[1]
+    out = common.channel_dbc_path(args.out or f"temp-output/{args.name}.dbc",
+                                  common.load_trace(trace, channel=args.can), can_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     # newline="" preserves cantools' CRLF line endings verbatim; without it,
     # text-mode writing on Windows translates each \n to \r\n, yielding \r\r\n.

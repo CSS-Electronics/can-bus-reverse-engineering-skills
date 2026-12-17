@@ -224,6 +224,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True)
+    common.add_can_arg(ap)
     ap.add_argument("--sidecar", required=True)
     ap.add_argument("--id", required=True, help="CAN id, e.g. 0x123")
     ap.add_argument("--min-len", type=int, default=4,
@@ -268,7 +269,7 @@ def main() -> int:
         args.lag_refine = args.max_lag
 
     can_id = int(args.id, 0)
-    df = common.load_trace(args.trace)
+    df = common.load_trace(args.trace, channel=args.can)
     groups = common.group_by_id(df)
     if can_id not in groups:
         print(f"ERROR: ID 0x{can_id:X} not in trace.", file=sys.stderr)
@@ -480,7 +481,7 @@ def main() -> int:
     for r in reps:
         print("  ".join(f"{str(r[c]):>9}" for c in cols))
 
-    out = Path(args.json) if args.json else Path(f"temp-output/bitsearch_{can_id:X}.json")
+    out = Path(args.json) if args.json else Path(f"temp-output/bitsearch_{can_id:X}{common.channel_tag(args.can)}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(reps, indent=2), encoding="utf-8")
     print(f"\nWrote {out}")
@@ -567,7 +568,8 @@ def main() -> int:
         print(f"Best (Motorola): byte {w['byte']} width {w['width']} "
               f"R^2 {w['r2']} plaus {w['plaus']}")
     print(f"Next: build_dbc.py --id 0x{w['id_hex']} {geom} --lag {w['lag_s']}{sgn} "
-          f"--trace {args.trace} --sidecar {args.sidecar} --name MySignal")
+          f"--trace {args.trace} --sidecar {args.sidecar} --name MySignal"
+          + (f" --can {args.can}" if args.can is not None else ""))
     return 0
 
 

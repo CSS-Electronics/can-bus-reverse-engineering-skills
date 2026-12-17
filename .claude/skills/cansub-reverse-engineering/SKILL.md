@@ -38,7 +38,8 @@ won't update cleanly. On a multi-node bus (where other nodes supply the ACK) pas
 `capture.py --listen-only` to keep the CANsub fully silent. Bit-rate
 auto-detection (`detect_bus.py`) is always passive/`listen_only` — you can't ACK
 while cycling candidate rates — so ACK only begins on the capture connection,
-after the rate is known. Human timing/value input is logged to a separate
+after the rate is known. (To *send* OBD2 / UDS read requests, use the separate
+`cansub-uds-obd2` skill, which asks the user first.) Human timing/value input is logged to a separate
 *sidecar* file and aligned to the trace by epoch timestamp (the CANsub sets its
 clock to host time on connect, so trace and sidecar share a reference).
 
@@ -48,7 +49,8 @@ clock to host time on connect, so trace and sidecar share a reference).
   multiplexor decoding, no J1939-PGN logic, no ISO-TP / TP reassembly for the
   *target* (deferred). A *multiplexed reference DBC* (e.g. OBD2) is fine — see the
   **Offline workflow** — because cantools decodes the reference; the raw target is
-  still treated as a plain field.
+  still treated as a plain field. Multi-frame UDS references (DBC attribute
+  `TransportProtocolType` = `ISOTP`, incl. extended addressing) are reassembled.
 - Three reference sources: a **live** human reference via the CANsub + Flask app (the
   Workflow below); when the user already has a recorded log with a decodable
   reference, **decode the reference from the log** (Offline workflow); or, when the
@@ -67,6 +69,10 @@ clock to host time on connect, so trace and sidecar share a reference).
   **checksum-like** bytes (a hint — not excluded, since a wide signal's low byte
   can resemble one).
 - The bus **bit-rate is unknown** and resolved by probing (`detect_bus.py`).
+- **Several CAN channels in one log:** The same ID on two channels is two different
+  messages, so they are never combined. If a script stops for this reason, run it once
+  per channel with `--can 1`, `--can 2`. A DBC named `can1-<name>.dbc` is used on CAN1
+  only. See `references/known-vehicle.md`.
 - **Profile**: choose silent (vehicle) vs ACK (bench) at `detect_bus.py`; an init
   health-check warns on an unhealthy bus. See `references/re-methodology.md`.
 
@@ -226,6 +232,18 @@ the user to run the one-time setup** — do not silently fall back to the system
 Python:
 - Windows: run `install.bat` from your working-directory root
 - macOS / Linux: `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`
+
+## Step 0 for passenger cars — what is already known?
+
+If the target is a car, ask for make, model, model year, market and where the CANsub /
+logger was connected, and offer to look the car up with the **`vehicle-dbc-lookup`**
+skill **before** capturing or searching. Say why: there may be a DBC that only needs a
+check with `check_dbc.py`, or UDS requests (**`cansub-uds-obd2`**) that give the value
+directly or serve as the reference. Details, and how to read the `check_dbc.py` verdicts:
+**`references/known-vehicle.md`**. Skip this step for sensor modules, trucks and
+machines, if the user has already given the answer, or if they decline. Ask in one
+message, and go on with the offline workflow in the meantime if the user already gave a
+log with a reference.
 
 ## CANsub technical reference
 
@@ -605,7 +623,7 @@ entirely.** Reference‑source‑agnostic: we decode strictly what the user's DB
 defines; multiplexed DBCs (e.g. OBD2) decode transparently via cantools.
 
 **Bundled OBD2 DBC — use it for any OBD2 reference.** This skill ships the standard
-OBD2 PID database at **`assets/obd2-dbc/OBD-v4.4.dbc`** (relative to this skill's
+OBD2 PID database at **`assets/obd2-dbc/OBD-v4.6.dbc`** (relative to this skill's
 directory). Whenever the reference is an **OBD2 response** — engine RPM, vehicle
 speed, coolant temperature, throttle, etc. (typically on response IDs `0x7E8`–
 `0x7EF`) — pass this file as `--dbc`; do **not** ask the user for an OBD2 DBC.
@@ -660,11 +678,11 @@ workflow unchanged.
 
 1. **Decode + confirm the reference.** First list what's decodable (covers "user
    forgot which signal / which DBC"). For an OBD2 reference, `<reference.dbc>` is
-   the bundled `assets/obd2-dbc/OBD-v4.4.dbc`; for a CSS Electronics GPS reference it
+   the bundled `assets/obd2-dbc/OBD-v4.6.dbc`; for a CSS Electronics GPS reference it
    is `assets/gps-dbc/canmod-gnss.dbc` (CANmod.gps) or
    `assets/gps-dbc/canedge-internal-can9.dbc` (CANedge internal GPS on CAN9) — see the
    bundled-DBC notes above:
-   `python scripts/decode_reference.py --trace <log.csv> --dbc assets/obd2-dbc/OBD-v4.4.dbc`
+   `python scripts/decode_reference.py --trace <log.csv> --dbc assets/obd2-dbc/OBD-v4.6.dbc`
    Then decode the chosen signal into a sidecar + plot:
    `python scripts/decode_reference.py --trace <log.csv> --dbc <reference.dbc> \
        --signal speed --label speed_ref --out temp-output/sidecar_speed_ref.csv \
@@ -931,6 +949,9 @@ is unchanged.
   for any other known steady value pass **`--anchor <value>`**. Anchors aren't
   always available, but when you have a clean one, it is the single strongest
   constraint on the calibration — lean on it.
+- **A ready-made DBC (downloaded, or from a sister car) is a lead, not a result.** Run
+  `check_dbc.py` first, and only report signals as decoded when they are *confirmed*
+  against a reference. `verify.py --signal <name>` gates one signal of such a DBC.
 - Every script supports `--help`. Pass `--device <id-substring>` to disambiguate
   if multiple CANsubs are connected; otherwise the first discovered is used.
 - For discrete-STATE targets (lock, gear, wiper), use `--mode holds` with the state
@@ -994,7 +1015,8 @@ is unchanged.
   per-frame glitches). The PNG/metrics are a preview, not a substitute; that interactive
   visual check is the gate. Numeric/digital readouts only (no analog needle gauges). Needs
   `rapidocr` + `onnxruntime` + `opencv-python` (in `requirements.txt`).
-- Reference material: `references/re-methodology.md` (the manual method this
+- Reference material: `references/known-vehicle.md` (cars: lookup, `check_dbc.py`, CAN
+  channels), `references/re-methodology.md` (the manual method this
   automates, plus the gate / multi-run discipline) and
   `references/signal-encoding.md` (bit order, sign, scale/offset, bit-packing,
   the plausibility prior, DBC start-bit conventions).

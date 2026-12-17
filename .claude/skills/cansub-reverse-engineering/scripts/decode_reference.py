@@ -12,8 +12,9 @@ usually fits far better than the hand-driven method (it may be coarser/sparser).
 
 REFERENCE-SOURCE AGNOSTIC: we decode strictly what the supplied DBC defines for
 the CAN IDs present in the log. cantools handles multiplexed DBCs (e.g. OBD2)
-transparently; the only protocol-specific logic is skipping diagnostic request IDs
-(--ids overrides). Frames whose ID isn't in the DBC are ignored - supply a DBC
+transparently. Multi-frame UDS works too: messages with TransportProtocolType "ISOTP"
+in the DBC are reassembled first (incl. extended addressing). Diagnostic request IDs
+are skipped (--ids overrides). Frames whose ID isn't in the DBC are ignored - supply a DBC
 that covers the IDs you care about.
 
 webCAN CSV is native to python-can-cansub; CANedge users can produce it from an
@@ -52,17 +53,12 @@ def _num(x):
 
 def _decode_subset(df, db, src_ids):
     """Decode every frame whose id is in src_ids -> list of (id, t, decoded_dict)."""
-    msgs = {i: db.get_message_by_frame_id(i) for i in src_ids}
-    sub = df[df["id"].isin(src_ids)]
     out = []
-    for t, cid, data in zip(sub["t"].to_numpy(), sub["id"].to_numpy(), sub["data"]):
-        try:
-            dec = msgs[int(cid)].decode(bytes(data), allow_truncated=True,
-                                        decode_choices=False)
-        except Exception:
-            continue
-        out.append((int(cid), float(t), dec))
-    return out
+    for i in src_ids:
+        sub = df[df["id"] == i]
+        out += [(int(i), t, dec) for t, dec in common.decode_message(
+            db.get_message_by_frame_id(i), zip(sub["t"].to_numpy(), sub["data"]))]
+    return sorted(out, key=lambda r: r[1])
 
 
 def _unit_of(db, src_ids, name) -> str:
@@ -80,7 +76,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--trace", required=True, help="recorded webCAN CSV (raw + reference)")
-    ap.add_argument("--dbc", required=True, help="DBC that decodes the reference source")
+    ap.add_argument("--dbc", required=True, help="DBC that decodes the reference source. "
+                    "can1-<name>.dbc = use it on CAN1 only (--can overrides)")
+    common.add_can_arg(ap)
     ap.add_argument("--signal", help="reference signal (name or case-insensitive "
                     "substring); omit to LIST decodable signals and stop")
     ap.add_argument("--label", help="sidecar label (default = resolved signal name)")
@@ -91,8 +89,9 @@ def main() -> int:
                     "diagnostic request IDs (e.g. 0x7DF)")
     args = ap.parse_args()
 
+    channel = args.can if args.can is not None else common.dbc_channel(args.dbc)
     try:
-        df = common.load_trace(args.trace)
+        df = common.load_trace(args.trace, channel=channel)
     except Exception as exc:  # noqa: BLE001 - surface a clear format hint
         print(f"ERROR: could not load '{args.trace}' as a webCAN CSV ({exc}).\n"
               f"This offline workflow expects webCAN format (header "
@@ -100,12 +99,14 @@ def main() -> int:
               f"DataBytes'). CANedge users: convert MF4->CSV with mdf2csv first.",
               file=sys.stderr)
         return 1
-    db = cantools.database.load_file(args.dbc)
+    db = cantools.database.load_file(args.dbc, strict=False)
 
     trace_ids = {int(i) for i in df["id"].unique()}
     dbc_ids = {m.frame_id for m in db.messages}
     src_ids = sorted(trace_ids & dbc_ids)
-    all_src_ids = list(src_ids)            # still excluded from the raw-bus search below
+    # still excluded from the raw-bus search below, as are the UDS requests themselves
+    tp = [m for m in db.messages if m.frame_id in trace_ids and common.isotp_config(m)]
+    all_src_ids = list(src_ids) + [i for i in map(common.isotp_request_id, tp) if i in trace_ids]
     if not args.ids:
         # Skip diagnostic requests (e.g. a scan tool's 0x7DF polls) - they decode as garbage.
         req = {m.frame_id for m in db.messages if m.name.upper().endswith("_TX")}
@@ -245,11 +246,16 @@ def main() -> int:
     fig.savefig(png, dpi=110)
     print(f"Wrote {png}  - review this to confirm the reference looks right.")
 
+    flag = f" --can {channel}" if channel is not None else ""
     print(f"\nNext: search the RAW bus, EXCLUDING the reference source so it can't "
           f"self-match:\n"
-          f"  python scripts/survey.py --trace {args.trace} --exclude-ids {src}\n"
-          f"  python scripts/correlate.py --trace {args.trace} --sidecar {out} "
+          f"  python scripts/survey.py --trace {args.trace}{flag} --exclude-ids {src}\n"
+          f"  python scripts/correlate.py --trace {args.trace}{flag} --sidecar {out} "
           f"--type continuous --exclude-ids {src}")
+    others = [c for c in df.attrs["channels"] if c != channel]
+    if channel is not None and others:
+        print(f"The log also has {', '.join(f'CAN{c}' for c in others)}: To search there instead, "
+              f"use --can {others[0]} and leave out --exclude-ids (it lists IDs of CAN{channel}).")
     return 0
 
 

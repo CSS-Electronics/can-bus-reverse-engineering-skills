@@ -57,12 +57,18 @@ Options:
 - Signals sharing a CAN **frame id** are merged into one message.
 - A re-merged signal with the **same name replaces** the previous definition, so
   re-running after re-decoding a signal is idempotent (no duplicates).
+- **Several CAN channels:** Inputs named `can1-<signal>.dbc` / `can2-<signal>.dbc` are
+  never mixed. Each channel gets its own file: `can1-<application>.dbc`,
+  `can2-<application>.dbc`. Without prefixes there is one `<application>.dbc` as before.
+  `--out` only works when all inputs belong to one channel.
 - The combined `<application>.dbc` at the app-dir root is never fed back into
   itself (it's excluded from the `*/*.dbc` scan).
 - Prints the inputs it combined and a per-message signal summary.
 
 ## Notes
 
+- Do not combine files downloaded from the vehicle DBC database into the result unless
+  the user accepts their license (mostly CC BY-SA 4.0) for the combined file.
 - Requires `cantools` (already a dependency of the reverse-engineering toolchain).
 - This is the structured, all-at-once combine. The reverse-engineering skill also
   ships a lower-level `merge_dbc.py` that folds in **one** DBC at a time; prefer
