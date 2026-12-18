@@ -23,8 +23,8 @@ import time
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-WEB_APP = "https://canlogger.csselectronics.com/tools/vehicle-dbc/"
-DATA = WEB_APP + "data/v1"
+WEB_APP = "https://www.csselectronics.com/pages/vehicle-dbc-file-lookup"
+DATA = "https://canlogger.csselectronics.com/tools/vehicle-dbc/data/v1"
 
 # --- data format: values left out of uds-requests.json (a published contract, see dist/README.md) ---
 REQUEST_DEFAULTS = {
@@ -125,6 +125,31 @@ def frame(data: list[int], pad: int) -> str:
     return bytes(data + [pad] * (8 - len(data))).hex().upper()
 
 
+def send_id(r: dict) -> str:
+    """CAN ID a request is sent to. A long response needs a Flow Control frame, and that must go to the one ECU that
+    answers (ISO 15765-4). So a request to all ECUs (7DF, 18DB33F1) with a long response goes to that ECU instead:
+    7ED -> 7E5, 18DAF1xx -> 18DAxxF1. The source lists these requests with the functional ID (OBDb, MG cars)."""
+    tx, rx = r["tx_id"], r["rx_id"]
+    if not (r["fc_required"] and tx in ("7DF", "18DB33F1")):
+        return tx
+    return f"{int(rx, 16) - 8:X}" if len(rx) == 3 else f"18DA{rx[-2:]}F1"
+
+
+def send_order(reqs: list[dict]) -> list[dict]:
+    """Requests in the order they are sent, each frame once. Several ECUs can answer the same request (e.g. 7DF 22 B001
+    in MG cars): it is sent once, with a Flow Control frame and a session if any of them needs one."""
+    out: dict[tuple, dict] = {}
+    for r in sorted(({**r, "tx_id": send_id(r)} for r in reqs), key=lambda r: (r["tx_id"], r["service"], r["did"])):
+        key = (r["tx_id"], r.get("tx_ext_addr"), r["service"], r["did"])
+        if key in out:
+            m = out[key]
+            m["fc_required"] = m["fc_required"] or r["fc_required"]
+            m["session"] = m.get("session") or r.get("session")
+        else:
+            out[key] = r
+    return list(out.values())
+
+
 def build_transmit(reqs: list[dict], spacing_ms: int, pad: int = 0xAA, log: bool = False) -> list[dict]:
     """CANedge transmit entries: one request every `spacing_ms`, all in one cycle. Same timing as the OBD tool of the
     CANedge configuration editor. The vehicle DBC lookup app has the same function (src/data/transmit.ts)."""
@@ -132,7 +157,7 @@ def build_transmit(reqs: list[dict], spacing_ms: int, pad: int = 0xAA, log: bool
     session_done = set()
     slots = 0  # a Flow Control frame shares the slot of its request
     fc_offset = min(50, spacing_ms // 20 * 10)
-    for r in sorted(reqs, key=lambda r: (r["tx_id"], r["service"], r["did"])):
+    for r in send_order(reqs):
         ext = r["id_format"] == "extended"
         tx = r["tx_id"]
 

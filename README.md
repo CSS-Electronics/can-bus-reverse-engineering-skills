@@ -58,7 +58,7 @@ CAN traffic to capture. We recommend verifying via [webCAN](https://www.csselect
 
 ## Start with what is already known about your car
 
-For 800+ passenger cars, our [vehicle DBC database](https://canlogger.csselectronics.com/tools/vehicle-dbc/) holds DBC files, UDS request lists and the supported OBD2 PIDs. The skills download the files for your car and check them against your own data before they are used, since a file can be incomplete or made for another model year.
+For 800+ passenger cars, our [vehicle DBC database](https://www.csselectronics.com/pages/vehicle-dbc-file-lookup) holds DBC files, UDS request lists and the supported OBD2 PIDs. The skills download the files for your car and check them against your own data before they are used, since a file can be incomplete or made for another model year.
 
 **Safety:** The `cansub-uds-obd2` skill sends diagnostic requests to the car. It only reads data (services 01, 09, 21 and 22) and asks you before it sends anything. Use it with the car parked and the ignition on, and at your own risk. It has been tested with simulated cars over real CANsub hardware, but not yet in a real car. The other skills never send data frames.
 

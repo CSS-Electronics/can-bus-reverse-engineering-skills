@@ -12,8 +12,8 @@ description: >
 
 # Vehicle DBC lookup
 
-The database: https://canlogger.csselectronics.com/tools/vehicle-dbc/ (also a web app, for users who prefer to browse).
-The script downloads from there at runtime. It needs internet access, but no packages beyond Python.
+The database is also a web app, for users who prefer to browse: https://www.csselectronics.com/pages/vehicle-dbc-file-lookup
+The script downloads the data itself at runtime. It needs internet access, but no packages beyond Python.
 
 `python` is the project venv (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` on macOS / Linux). Run from the
 working directory root; `scripts/` is short for `.claude/skills/vehicle-dbc-lookup/scripts/`.
